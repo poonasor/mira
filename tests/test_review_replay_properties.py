@@ -295,10 +295,30 @@ async def test_new_real_engine_cannot_reuse_old_source_after_context_failure(mon
     from mira.core import engine as engine_mod
     from mira.core.engine import ReviewEngine
     from mira.index.store import FileSummary, IndexStore
-    from test_engine import TestAgenticToolsOnIndexedRepos
 
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
-    provider = TestAgenticToolsOnIndexedRepos()._make_provider()
+    # Keep this real-engine fixture independent of pytest's import mode.
+    provider = MagicMock()
+    provider.get_pr_info = AsyncMock(
+        return_value=PRInfo(
+            "t", "", "main", "f", "https://github.com/test/repo/pull/1", 1, "test", "repo"
+        )
+    )
+    provider.get_pr_diff = AsyncMock(
+        return_value="""diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@ -1 +1 @@
+-old
++new
+"""
+    )
+    provider.get_repo_tree = AsyncMock(return_value=["src/a.py", "src/b.py"])
+    provider.get_unresolved_bot_threads = AsyncMock(return_value=[])
+    provider.find_bot_comment = AsyncMock(return_value=None)
+    provider.post_comment = AsyncMock()
+    provider.update_comment = AsyncMock()
+    provider.resolve_outdated_review_threads = AsyncMock(return_value=0)
     provider.post_review = AsyncMock(return_value=[])
     info = provider.get_pr_info.return_value
     a, b = "a" * 40, "b" * 40
