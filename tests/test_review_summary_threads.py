@@ -36,8 +36,7 @@ PATH = "workers/app/src/jobs/integrationRelease.ts"
 TITLE = "Failed claim page aborts later notices"
 BODY = f"**Bug**  \n⚠️ Warning\n\n**{TITLE}**\n\nLater opted-in shops never get a notice."
 DIFF = (
-    f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n"
-    "@@ -225 +225 @@\n-old\n+current\n"
+    f"diff --git a/{PATH} b/{PATH}\n--- a/{PATH}\n+++ b/{PATH}\n@@ -225 +225 @@\n-old\n+current\n"
 )
 
 
@@ -172,7 +171,9 @@ async def test_two_review_retarget_and_dedup_preserve_unresolved_summary(replay)
     "active,resolved,outdated",
     [(0, 0, 0), (1, 0, 0), (2, 1, 1), (4, 2, 3), (0, 1, 0), (0, 0, 1), (0, 3, 4)],
 )
-async def test_only_surviving_current_threads_change_zero_new_summary(replay, active, resolved, outdated):
+async def test_only_surviving_current_threads_change_zero_new_summary(
+    replay, active, resolved, outdated
+):
     case = replay
     case.state.head = NEW_HEAD
     case.state.calls = 1
