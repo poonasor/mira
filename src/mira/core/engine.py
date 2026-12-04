@@ -903,7 +903,7 @@ class ReviewEngine:
         pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
         selection_head = getattr(self, "_review_only_paths_head", None)
-        if selection_head is not None and (
+        if self._review_only_paths is not None and (
             not selection_head or selection_head != pr_info.head_sha
         ):
             # The saved skipped-path set belongs to a different snapshot.

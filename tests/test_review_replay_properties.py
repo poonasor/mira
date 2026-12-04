@@ -197,6 +197,26 @@ async def test_failed_fresh_head_read_does_not_claim_review_is_current(review_ca
     assert not case.tracker.get_active()
 
 
+async def test_forge_outage_releases_pending_review_for_explicit_redelivery(review_case):
+    case = review_case
+    original = case.forge.get_pr_info
+    worker = asyncio.create_task(case.request())
+    await asyncio.wait_for(case.engine.started.wait(), 2)
+    case.forge.head = "b" * 40
+    await case.request()
+    case.forge.get_pr_info = AsyncMock(side_effect=RuntimeError("forge unavailable"))
+    case.engine.release.set()
+    with pytest.raises(RuntimeError, match="forge unavailable"):
+        await asyncio.wait_for(worker, 2)
+    assert case.engine.heads == ["a" * 40]
+    assert case.tracker.get_all()[0].status == "failed"
+    assert not case.tracker.get_active()
+    # No persistent retry queue is claimed: a later delivery recovers the head.
+    case.forge.get_pr_info = original
+    await case.request()
+    assert case.engine.heads == ["a" * 40, "b" * 40]
+
+
 async def test_pending_new_head_is_reviewed_even_when_old_review_raises(review_case, monkeypatch):
     case = review_case
     original = case.engine.review_pr
@@ -232,6 +252,75 @@ async def test_same_failed_head_is_not_automatically_retried(review_case, monkey
     with pytest.raises(RuntimeError, match="same snapshot failed"):
         await asyncio.wait_for(worker, 2)
     assert case.engine.heads == ["a" * 40]
+    assert not case.tracker.get_active()
+
+
+@pytest.mark.parametrize("burst_size", [1, 8])
+async def test_new_delivery_invalidates_stale_head_read_after_failure(
+    review_case, monkeypatch, burst_size
+):
+    case = review_case
+    original = case.engine.review_pr
+
+    async def failure(url):
+        await original(url)
+        raise RuntimeError("old snapshot failed")
+
+    monkeypatch.setattr(case.engine, "review_pr", failure)
+    case.forge.pause_first_read = True
+    worker = asyncio.create_task(case.request())
+    await asyncio.wait_for(case.engine.started.wait(), 2)
+    await case.request(title="duplicate of failed snapshot")
+    case.engine.release.set()
+    await asyncio.wait_for(case.forge.read_started.wait(), 2)
+    case.forge.head = "b" * 40
+    for _ in range(burst_size):
+        await case.request(title="new head while failed snapshot response is in flight")
+    case.forge.release_read.set()
+    await asyncio.wait_for(worker, 2)
+    assert case.engine.heads == ["a" * 40, "b" * 40]
+    assert case.forge.reads >= 2
+    assert not case.tracker.get_active()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+@pytest.mark.parametrize("snapshot", [None, ""])
+async def test_pending_delivery_survives_missing_initial_snapshot(
+    review_case, monkeypatch, failed, snapshot
+):
+    case = review_case
+    original = case.engine.review_pr
+
+    async def missing_snapshot(url):
+        result = await original(url)
+        case.engine._pr_info = None if snapshot is None else SimpleNamespace(head_sha=snapshot)
+        if failed:
+            raise RuntimeError("initial metadata unavailable")
+        return result
+
+    monkeypatch.setattr(case.engine, "review_pr", missing_snapshot)
+    worker = asyncio.create_task(case.request())
+    await asyncio.wait_for(case.engine.started.wait(), 2)
+    case.forge.head = "b" * 40
+    await case.request(title="push while initial metadata was unavailable")
+    case.engine.release.set()
+    await asyncio.wait_for(worker, 2)
+    assert case.engine.heads == ["a" * 40, "b" * 40]
+    assert not case.tracker.get_active()
+
+
+async def test_missing_snapshot_failure_without_new_delivery_is_not_retried(
+    review_case, monkeypatch
+):
+    case = review_case
+
+    async def failure(_url):
+        raise RuntimeError("initial metadata unavailable")
+
+    monkeypatch.setattr(case.engine, "review_pr", AsyncMock(side_effect=failure))
+    with pytest.raises(RuntimeError, match="initial metadata unavailable"):
+        await case.request()
+    case.engine.review_pr.assert_awaited_once()
     assert not case.tracker.get_active()
 
 
@@ -273,8 +362,11 @@ async def test_completion_event_binds_final_head_and_final_result(review_case):
     assert data["key_issues"] == 2
 
 
-@pytest.mark.parametrize("selection_head", ["", "a" * 40, "b" * 40])
-async def test_real_engine_binds_review_rest_selection_to_fetched_snapshot(selection_head):
+@pytest.mark.parametrize("selection_head", [None, "", "a" * 40, "b" * 40])
+@pytest.mark.parametrize("only_paths", [None, set(), {"old.py"}])
+async def test_real_engine_binds_review_rest_selection_to_fetched_snapshot(
+    selection_head, only_paths
+):
     from mira.core.engine import ReviewEngine
 
     info = PRInfo(
@@ -282,13 +374,13 @@ async def test_real_engine_binds_review_rest_selection_to_fetched_snapshot(selec
     )
     provider = SimpleNamespace(get_pr_info=AsyncMock(return_value=info))
     engine = ReviewEngine(config=MiraConfig(), llm=MagicMock(), provider=provider)
-    engine._review_only_paths = {"old.py"}
+    engine._review_only_paths = only_paths
     engine._review_only_paths_head = selection_head
     engine._start_check = AsyncMock(return_value=None)
     engine._finish_check = AsyncMock()
     engine._review_pr = AsyncMock(return_value=ReviewResult())
     await asyncio.wait_for(engine.review_pr(info.url), 5)
-    assert engine._review_only_paths == ({"old.py"} if selection_head == info.head_sha else None)
+    assert engine._review_only_paths == (only_paths if selection_head == info.head_sha else None)
 
 
 async def test_new_real_engine_cannot_reuse_old_source_after_context_failure(monkeypatch, tmp_path):

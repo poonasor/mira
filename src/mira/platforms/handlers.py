@@ -189,7 +189,7 @@ async def _review_latest_heads(
     pr_url: str,
     *,
     only_paths: set[str] | None = None,
-    only_paths_head: str = "",
+    only_paths_head: str | None = "",
 ) -> Any:
     """Keep one claim until the reviewed snapshot catches the current forge head.
 
@@ -216,14 +216,19 @@ async def _review_latest_heads(
         if not isinstance(reviewed, str) or not reviewed:
             # Providers without snapshot SHAs cannot support head comparison.
             if failure is not None:
-                raise failure
-            review_tracker.complete(repo, number)
-            return result, ""
+                if review_tracker.request_version(repo, number) == started_version:
+                    raise failure
+                continue
+            if review_tracker.complete_if_unchanged(repo, number, started_version):
+                return result, ""
+            continue
         while True:
             version = review_tracker.request_version(repo, number)
             if failure is not None and version == started_version:
                 raise failure  # no newer delivery; never paid-retry this failure
             current = await provider.get_pr_info(pr_url)
+            if review_tracker.request_version(repo, number) != version:
+                continue  # this response predates a delivery received in flight
             if not current.head_sha:
                 raise RuntimeError("Cannot verify the latest PR head after review")
             if current.head_sha != reviewed:
@@ -326,7 +331,7 @@ async def run_pr_command(
                 number,
                 pr_url,
                 only_paths=set(progress.skipped_paths),
-                only_paths_head=selection_head,
+                only_paths_head=selection_head or "",
             )
         except BaseException as exc:
             review_tracker.fail(repo_full, number, str(exc))
