@@ -73,7 +73,8 @@ def is_agent_instruction_path(path: str) -> bool:
 
 
 def is_docs_path(path: str) -> bool:
-    """True for documentation Mira skips: `*.md` or under top-level `docs/`.
+    """True for documentation Mira skips: `*.md` or under top-level `docs/`
+    (both case-insensitive, so `README.MD` and `Docs/` count).
 
     Agent-instruction files are never docs (see is_agent_instruction_path).
     """
@@ -83,7 +84,8 @@ def is_docs_path(path: str) -> bool:
     p = p.lstrip("/")
     if not p or p.endswith("/") or is_agent_instruction_path(p):
         return False
-    return p.lower().endswith(".md") or p.startswith("docs/")
+    lower = p.lower()
+    return lower.endswith(".md") or lower.startswith("docs/")
 
 
 def _sort_priority(file_diff: FileDiff) -> tuple[int, int]:

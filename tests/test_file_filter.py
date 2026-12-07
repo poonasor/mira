@@ -121,6 +121,7 @@ class TestDocsFilter:
             _make_file("apps/web/CHANGELOG.MD"),
             _make_file("docs/runbooks/rotate.md"),
             _make_file("docs/ops/baseline/dev.json"),
+            _make_file("Docs/api/notes.txt"),
             _make_file("src/app.py"),
         ]
         assert [f.path for f in filter_files(files, FilterConfig())] == ["src/app.py"]
