@@ -180,9 +180,9 @@ class _RetryWait:
 # Per event loop: account key -> semaphore. Module-level so every provider
 # instance (rebuilt per request) shares one gate per account. The account is
 # (base_url, api_key_env): the env var's name, so two accounts behind one name
-# share a cap. The first max_concurrency seen for an account sets its cap until
-# restart; a later different value (another repo's .mira.yaml, a config reload)
-# does not resize it. Mira runs reviews on one event loop, so the dict needs no
+# share a cap. max_concurrency is deployment-only (a repo's .mira.yaml cannot
+# set it); the first value seen for an account sets its cap until restart, so
+# a config reload does not resize it. Mira runs reviews on one event loop, so the dict needs no
 # lock.
 _account_gates: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Semaphore]

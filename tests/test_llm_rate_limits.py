@@ -193,6 +193,13 @@ class TestConcurrencyCap:
         assert peak == 5
 
 
+def test_repo_overlay_cannot_change_the_cap():
+    from mira.config import _strip_deployment_only_llm_settings
+
+    overlay = {"llm": {"model": "m2", "max_concurrency": None}}
+    assert _strip_deployment_only_llm_settings(overlay)["llm"] == {"model": "m2"}
+
+
 def test_json_bodies_are_valid():
     json.loads(_RATE)
     json.loads(_QUOTA)

@@ -496,6 +496,8 @@ _DEPLOYMENT_ONLY_LLM_KEYS = frozenset(
         "provider",
         "base_url",
         "api_key_env",
+        # the account-wide burst cap: a repo must not lift or remove it
+        "max_concurrency",
         "codex_command",
         "codex_home",
         "codex_sandbox",
