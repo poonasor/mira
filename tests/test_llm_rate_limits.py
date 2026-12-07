@@ -54,6 +54,24 @@ class TestClassify429:
         with pytest.raises(QuotaExhaustedError):
             LLMProvider._handle_error(_resp(429, '{"error":{"code":"insufficient_quota"}}'))
 
+    def test_rate_limit_exhausted_is_a_retriable_rate_limit(self):
+        # some providers word a transient burst 429 this way
+        body = '{"error":{"message":"Rate limit exhausted, retry shortly"}}'
+        with pytest.raises(RateLimitedError) as info:
+            LLMProvider._handle_error(_resp(429, body))
+        assert _retriable(info.value)
+
+    def test_limit_reasons_follow_the_same_split(self):
+        from mira.core.engine import (
+            QUOTA_EXHAUSTED_REASON,
+            RATE_LIMITED_REASON,
+            _llm_limit_reason,
+        )
+
+        assert _llm_limit_reason(["429: Rate limit exhausted"]) == RATE_LIMITED_REASON
+        assert _llm_limit_reason(["429: Weekly/Monthly Limit Exhausted."]) == QUOTA_EXHAUSTED_REASON
+        assert _llm_limit_reason(["failed on: # avoid the rate limit here"]) is None
+
 
 class TestRetryWait:
     class _State:
@@ -130,6 +148,28 @@ class TestConcurrencyCap:
             *[p.complete([{"role": "user", "content": "hi"}], json_mode=False) for p in providers]
         )
         assert peak == 2
+
+    @pytest.mark.asyncio
+    async def test_each_base_url_has_its_own_cap(self, monkeypatch):
+        in_flight: dict[str, int] = {}
+        peak: dict[str, int] = {}
+
+        async def respond(request):
+            host = request.url.host
+            in_flight[host] = in_flight.get(host, 0) + 1
+            peak[host] = max(peak.get(host, 0), in_flight[host])
+            await asyncio.sleep(0.02)
+            in_flight[host] -= 1
+            return httpx.Response(200, json=_OK)
+
+        _patch_transport(monkeypatch, respond)
+        a = _config(max_concurrency=2, base_url="https://cap-a.example/v1")
+        b = _config(max_concurrency=2, base_url="https://cap-b.example/v1")
+        providers = [LLMProvider(a) for _ in range(4)] + [LLMProvider(b) for _ in range(4)]
+        await asyncio.gather(
+            *[p.complete([{"role": "user", "content": "hi"}], json_mode=False) for p in providers]
+        )
+        assert peak == {"cap-a.example": 2, "cap-b.example": 2}
 
     @pytest.mark.asyncio
     async def test_no_cap_when_unset(self, monkeypatch):

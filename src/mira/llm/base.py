@@ -134,13 +134,17 @@ def _retriable(exception: BaseException) -> bool:
     )
 
 
-# Longest Retry-After Mira will sleep for before retrying a 429.
+# Longest Retry-After Mira will sleep for before retrying a 429. On purpose
+# this can exceed ``retry_max_wait``: retrying before the provider's own hint
+# only spends another call on a certain 429. A non-numeric (HTTP-date)
+# Retry-After is ignored and the jittered backoff applies.
 MAX_RETRY_AFTER_SECONDS = 120.0
 
 # Quota (not rate) exhaustion in a 429 body: z.ai code 1310 "Weekly/Monthly
-# Limit Exhausted", OpenAI "insufficient_quota".
+# Limit Exhausted", OpenAI "insufficient_quota". "Rate limit exhausted" is how
+# some providers word a transient 429, so it stays retriable.
 _QUOTA_EXHAUSTED_RE = re.compile(
-    r'"code"\s*:\s*"?1310\b|limit exhausted|insufficient_quota', re.IGNORECASE
+    r'"code"\s*:\s*"?1310\b|insufficient_quota|(?<!rate )limit exhausted', re.IGNORECASE
 )
 
 
@@ -174,7 +178,12 @@ class _RetryWait:
 
 
 # Per event loop: account key -> semaphore. Module-level so every provider
-# instance (rebuilt per request) shares one gate per account.
+# instance (rebuilt per request) shares one gate per account. The account is
+# (base_url, api_key_env): the env var's name, so two accounts behind one name
+# share a cap. The first max_concurrency seen for an account sets its cap until
+# restart; a later different value (another repo's .mira.yaml, a config reload)
+# does not resize it. Mira runs reviews on one event loop, so the dict needs no
+# lock.
 _account_gates: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[tuple[str, str], asyncio.Semaphore]
 ] = weakref.WeakKeyDictionary()

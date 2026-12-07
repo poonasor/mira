@@ -115,8 +115,13 @@ def _response_excerpt(text: object, limit: int = 300) -> str:
 
 RATE_LIMITED_REASON = "rate limited by the LLM provider"
 QUOTA_EXHAUSTED_REASON = "LLM provider usage quota exhausted"
-_QUOTA_TEXT_RE = re.compile(r'quota exhausted|limit exhausted|"code"\s*:\s*"?1310\b', re.IGNORECASE)
-_RATE_TEXT_RE = re.compile(r"error 429\b|\(429\)|rate limit", re.IGNORECASE)
+_QUOTA_TEXT_RE = re.compile(
+    r'quota exhausted|(?<!rate )limit exhausted|"code"\s*:\s*"?1310\b', re.IGNORECASE
+)
+# Not a bare "rate limit": PR text echoed in an error could contain that.
+_RATE_TEXT_RE = re.compile(
+    r"error 429\b|\(429\)|rate limit(?:ed| reached| exceeded| exhausted)", re.IGNORECASE
+)
 
 
 def _llm_limit_reason(errors: list[BaseException | str]) -> str | None:
