@@ -881,6 +881,33 @@ class ReviewEngine:
             f"Comment `{self._mention()} review-rest` to retry the failed files."
         )
 
+    async def _check_requirements_safe(self, pr_info: PRInfo, diff_text: str):
+        """``(TaskRequirements, [RequirementCheck])`` for the PR's originating
+        task card, or None. Reads the card from the board, never from the PR.
+        Best-effort; never raises. Runs in parallel with the main review."""
+        cfg = self.config.review.requirements
+        if cfg.mode == "off" or self.dry_run or not diff_text.strip():
+            return None
+        try:
+            from mira.core.requirements import check_requirements, fetch_requirements
+
+            req = await fetch_requirements(cfg, pr_info.head_branch)
+            if req is None:
+                return None
+            checks = await check_requirements(self.llm, req, pr_info.title, diff_text)
+            if not checks:
+                return None
+            logger.info(
+                "Requirements: PR %s vs card %s: %s",
+                pr_info.url,
+                req.task_id,
+                ", ".join(f"{c.status}" for c in checks),
+            )
+            return req, checks
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Requirements check failed, continuing: %s", exc)
+            return None
+
     async def _detect_overlaps_safe(
         self,
         pr_info: PRInfo,
@@ -1187,8 +1214,12 @@ class ReviewEngine:
         # review itself is skipped (empty incremental diff): findings only
         # surface in the walkthrough, which won't be posted.
         overlap_task = None
+        requirements_task = None
         if diff_text.strip():
             overlap_task = _asyncio.create_task(self._detect_overlaps_safe(pr_info, full_diff_text))
+            requirements_task = _asyncio.create_task(
+                self._check_requirements_safe(pr_info, full_diff_text)
+            )
 
         try:
             result = await self._review_diff_internal(
@@ -1207,6 +1238,8 @@ class ReviewEngine:
         except BaseException as exc:
             if overlap_task is not None:
                 overlap_task.cancel()
+            if requirements_task is not None:
+                requirements_task.cancel()
 
             # Await the in-progress walkthrough notification BEFORE updating the
             # comment. If the walkthrough LLM call resolved but the callback
@@ -1271,6 +1304,11 @@ class ReviewEngine:
             with contextlib.suppress(Exception):
                 overlaps = await overlap_task
 
+        requirements = None
+        if requirements_task is not None:
+            with contextlib.suppress(Exception):
+                requirements = await requirements_task
+
         # Inline comments must anchor to lines in the PR's diff vs base, or
         # GitHub 422s them at posting time and the key-issues table ends up
         # naming findings with no inline attached. Drop them here and re-sync.
@@ -1309,6 +1347,16 @@ class ReviewEngine:
                 mention=self._mention(),
                 open_threads=open_threads,
             )
+            # After the findings clamp, which may raise a score to 5 when
+            # nothing posted: a missing acceptance criterion still caps it.
+            requirements_section = ""
+            if requirements:
+                from mira.core.requirements import apply_requirements_cap, render_section
+
+                req, checks = requirements
+                req_cfg = self.config.review.requirements
+                capped = apply_requirements_cap(result.walkthrough, checks, req_cfg)
+                requirements_section = render_section(req, checks, req_cfg, capped)
             if self.dry_run:
                 logger.info("Dry run: skipping walkthrough comment posting")
             else:
@@ -1421,6 +1469,8 @@ class ReviewEngine:
                                 )
                         except Exception:  # noqa: BLE001
                             logger.debug("Graphify walkthrough annotation skipped", exc_info=True)
+                    if requirements_section:
+                        markdown += "\n" + requirements_section
                     markdown = strip_score_markers(markdown)
                     if score_block:
                         markdown += "\n\n" + score_block

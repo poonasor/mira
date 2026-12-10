@@ -301,6 +301,32 @@ class OverlapConfig(BaseModel):
     title_similarity_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
 
 
+class RequirementsConfig(BaseModel):
+    """Requirements coverage: judge the PR against its originating task card.
+
+    The card is found from the PR head branch (``branch_pattern`` group 1 is
+    the task id) and read from ``url_template`` (``{task_id}`` placeholder)
+    with a bearer token from ``token_file`` or the env var ``token_env``.
+    Off until ``mode`` is ``report`` (section only, logs the would-be cap) or
+    ``enforce`` (a missing criterion caps the score at ``cap_score``).
+    """
+
+    mode: Literal["off", "report", "enforce"] = "off"
+    url_template: str = ""
+    task_link_template: str = ""
+    branch_pattern: str = r"-task-(\d+)$"
+    token_file: str = ""
+    token_env: str = "MIRA_REQUIREMENTS_TOKEN"
+    description_field: str = "description"
+    # Skip cards with no "Done means"-style section instead of judging the
+    # PR against the whole description.
+    require_section: bool = False
+    cap_score: int = Field(default=3, ge=1, le=4)
+    # "missing" verdicts below this LLM confidence are shown but never cap.
+    confidence_floor: float = Field(default=0.7, ge=0.0, le=1.0)
+    timeout_seconds: float = Field(default=10.0, gt=0)
+
+
 class ReviewConfig(BaseModel):
     context_lines: int = Field(default=3, ge=0)
     # Total diff size cap. Above this, the diff is *not* truncated arbitrarily —
@@ -422,6 +448,10 @@ class ReviewConfig(BaseModel):
     # Cross-PR overlap detection — flag other open PRs that step on this one
     # (same files = merge-conflict risk, or same goal = duplicate effort).
     overlap: OverlapConfig = Field(default_factory=OverlapConfig)
+
+    # Requirements coverage against the PR's originating task card (off by
+    # default; see RequirementsConfig).
+    requirements: RequirementsConfig = Field(default_factory=RequirementsConfig)
 
     # Automatically resolve bot review threads that the LLM verifies as fixed
     # on each review pass. Disable to leave all bot comments open until a human
