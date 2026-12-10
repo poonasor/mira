@@ -225,3 +225,13 @@ async def test_check_requirements_llm_error():
 
     req = reqs.TaskRequirements(1, "t", "c", True)
     assert await reqs.check_requirements(Boom(), req, "pr", "diff") == []
+
+
+async def test_fetch_requirements_bad_template_returns_none(fake_httpx):
+    for tpl in ("http://b/{other}", "http://b/{0}", "http://b/{"):
+        cfg = RequirementsConfig(mode="enforce", url_template=tpl)
+        assert await reqs.fetch_requirements(cfg, "nz-task-1") is None
+    cfg = RequirementsConfig(
+        mode="enforce", url_template="http://b/{task_id}", task_link_template="x/{nope}"
+    )
+    assert await reqs.fetch_requirements(cfg, "nz-task-1") is None

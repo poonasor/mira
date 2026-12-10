@@ -20,18 +20,18 @@ NOW = 1_000_000.0
 
 
 def _pr(**overrides: object) -> OpenPR:
-    base = dict(
-        owner="poonasor",
-        repo="demo",
-        number=1,
-        title="fix",
-        url="https://github.com/poonasor/demo/pull/1",
-        created_at=NOW - 3600,
-        draft=False,
-        private=True,
-        installation_id=7,
-        comment_body="",
-    )
+    base = {
+        "owner": "poonasor",
+        "repo": "demo",
+        "number": 1,
+        "title": "fix",
+        "url": "https://github.com/poonasor/demo/pull/1",
+        "created_at": NOW - 3600,
+        "draft": False,
+        "private": True,
+        "installation_id": 7,
+        "comment_body": "",
+    }
     base.update(overrides)
     return OpenPR(**base)  # type: ignore[arg-type]
 
@@ -54,7 +54,9 @@ def test_selects_stub_and_unseen_lost_webhook_only() -> None:
     lost = _pr(number=2, url="https://example/2", comment_body="", created_at=NOW - 3600)
     fresh = _pr(number=3, url="https://example/3", comment_body="", created_at=NOW - 60)
     seen = _pr(number=4, url="https://example/4", comment_body="")
-    old = _pr(number=5, url="https://example/5", comment_body="", created_at=NOW - WINDOW_SECONDS - 10)
+    old = _pr(
+        number=5, url="https://example/5", comment_body="", created_at=NOW - WINDOW_SECONDS - 10
+    )
     unread = _pr(number=6, url="https://example/6", comment_body=None)
     draft = _pr(number=7, url="https://example/7", draft=True, comment_body="Reviewing this PR")
     done = _pr(number=8, url="https://example/8", comment_body="*1 files reviewed*")

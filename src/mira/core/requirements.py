@@ -161,7 +161,12 @@ async def fetch_requirements(cfg, branch: str) -> TaskRequirements | None:
     task_id = task_id_from_branch(branch, cfg.branch_pattern)
     if task_id is None:
         return None
-    url = cfg.url_template.format(task_id=task_id)
+    try:
+        url = cfg.url_template.format(task_id=task_id)
+        link = cfg.task_link_template.format(task_id=task_id) if cfg.task_link_template else ""
+    except (KeyError, IndexError, ValueError, AttributeError) as exc:
+        logger.warning("Requirements: bad url/task_link template: %s", exc)
+        return None
     headers = {"Accept": "application/json"}
     token = _token(cfg)
     if token:
@@ -191,7 +196,6 @@ async def fetch_requirements(cfg, branch: str) -> TaskRequirements | None:
         criteria = text
     if len(criteria) > MAX_CRITERIA_CHARS:
         criteria = criteria[:MAX_CRITERIA_CHARS].rstrip() + "\n…(truncated)"
-    link = cfg.task_link_template.format(task_id=task_id) if cfg.task_link_template else ""
     return TaskRequirements(
         task_id=task_id,
         title=str(data.get("title") or "").strip(),
