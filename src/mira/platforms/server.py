@@ -127,6 +127,19 @@ def create_app(
             )
         )
 
+        resume_task = None
+        if app_auth is not None:
+            from mira.platforms.resume_reviews import resume_killed_reviews
+
+            resume_task = asyncio.create_task(resume_killed_reviews(app_auth, bot_name))
+            resume_task.add_done_callback(
+                lambda t: (
+                    logger.warning("Interrupted-review resume failed: %s", t.exception())
+                    if not t.cancelled() and t.exception()
+                    else None
+                )
+            )
+
         yield
         if backfill_task is not None and not backfill_task.done():
             backfill_task.cancel()
@@ -136,6 +149,8 @@ def create_app(
             bb_task.cancel()
         if not vuln_task.done():
             vuln_task.cancel()
+        if resume_task is not None and not resume_task.done():
+            resume_task.cancel()
 
     app = FastAPI(title="Mira", lifespan=lifespan)
 
