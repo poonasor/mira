@@ -67,9 +67,9 @@ def select_resumes(prs: list[OpenPR], now: float, seen: set[str]) -> list[OpenPR
         if age < 0 or age > WINDOW_SECONDS:
             continue
         body = pr.comment_body
-        if body and is_killed_stub(body):
-            chosen.append(pr)
-        elif body == "" and LOST_MIN_SECONDS <= age and pr.url not in seen:
+        if (body and is_killed_stub(body)) or (
+            body == "" and age >= LOST_MIN_SECONDS and pr.url not in seen
+        ):
             chosen.append(pr)
         if len(chosen) >= MAX_PER_START:
             break
@@ -166,9 +166,7 @@ async def collect_open_prs(app_auth: Any) -> list[OpenPR]:
     from mira.dashboard.api import _app_db
 
     repos = [
-        repo
-        for repo in _app_db.list_repos()
-        if repo.platform == "github" and repo.installation_id
+        repo for repo in _app_db.list_repos() if repo.platform == "github" and repo.installation_id
     ]
     repos.sort(key=lambda repo: repo.updated_at or 0, reverse=True)
     found: list[OpenPR] = []
