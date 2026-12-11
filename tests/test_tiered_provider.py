@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
 
 from mira.config import LLMConfig
-from mira.exceptions import LLMError, NonRetriableLLMError
+from mira.exceptions import LLMError, NonRetriableLLMError, QuotaExhaustedError
 from mira.llm import create_llm, tiered
 from mira.llm.claude_cli import ClaudeCLIProvider
 from mira.llm.tiered import TieredProvider, is_health_failure, tier_key
@@ -72,6 +73,16 @@ def wrapped(inner: BaseException) -> LLMError:
 def http_failure(status: int) -> LLMError:
     cls = NonRetriableLLMError if 400 <= status < 500 and status != 429 else LLMError
     return wrapped(cls("api_error", status=status, body="upstream refused"))
+
+
+def quota_failure(reset: str | None) -> LLMError:
+    """z.ai code 1310, as the OpenAI-compatible provider raises it."""
+    tail = f" Your limit will reset at {reset}" if reset else ""
+    body = '{"error":{"code":"1310","message":"Weekly/Monthly Limit Exhausted.' + tail + '"}}'
+    return wrapped(QuotaExhaustedError("quota_exhausted", status=429, body=body))
+
+
+BEIJING = timezone(timedelta(hours=8))
 
 
 def pair(primary: FakeProvider, secondary: FakeProvider, cooldown: int = 600) -> TieredProvider:
@@ -345,3 +356,67 @@ class TestChain:
         assert await provider.complete(MESSAGES) == "third"
         assert (first.calls, second.calls, third.calls, fourth.calls) == (1, 1, 1, 0)
         assert provider.last_tier == "tier 3 (openai:m2)"
+
+
+class TestQuotaResetCooldown:
+    """A used-up quota that names its reset time sleeps until then, not 600s."""
+
+    @pytest.fixture
+    def wall(self, monkeypatch: pytest.MonkeyPatch) -> list[float]:
+        now = [datetime(2026, 12, 11, 22, 0, 0, tzinfo=BEIJING).timestamp()]
+        monkeypatch.setattr(tiered, "_wall_now", lambda: now[0])
+        return now
+
+    def test_reads_the_reset_stamp_as_beijing_time(self, wall: list[float]):
+        # 2026-12-14 15:14:26 +08:00 is 2 days, 17h 14m 26s after the wall clock.
+        expected = timedelta(days=2, hours=17, minutes=14, seconds=26).total_seconds()
+        assert tiered.quota_reset_in(quota_failure("2026-12-14 15:14:26")) == expected
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            quota_failure(None),
+            quota_failure("2026-12-11 21:59:00"),  # already past
+            quota_failure("2027-06-01 00:00:00"),  # beyond any quota window
+            quota_failure("2026-13-45 99:00:00"),  # not a date
+            http_failure(429),  # plain rate limit
+        ],
+        ids=["no-stamp", "past", "too-far", "garbage", "rate-limit"],
+    )
+    def test_no_usable_reset_time(self, error: LLMError, wall: list[float]):
+        assert tiered.quota_reset_in(error) is None
+
+    @pytest.mark.asyncio
+    async def test_tier_sleeps_until_the_reset_then_is_tried_again(
+        self, clock: list[float], wall: list[float]
+    ):
+        primary = FakeProvider(error=quota_failure("2026-12-14 15:14:26"))
+        secondary = FakeProvider(result="claude")
+        provider = pair(primary, secondary, cooldown=600)
+        await provider.review(MESSAGES)
+
+        until_reset = timedelta(days=2, hours=17, minutes=14, seconds=26).total_seconds()
+        assert tiered.cooldown_remaining(ZAI) == until_reset
+
+        clock[0] += until_reset - 1
+        await provider.review(MESSAGES)
+        assert primary.calls == 1  # the 600s cooldown alone would have retried it
+
+        clock[0] += 2
+        primary.error, primary.result = None, "zai"
+        assert await provider.review(MESSAGES) == "zai"
+
+    @pytest.mark.asyncio
+    async def test_quota_without_a_stamp_keeps_the_normal_cooldown(
+        self, clock: list[float], wall: list[float]
+    ):
+        await pair(FakeProvider(error=quota_failure(None)), FakeProvider(), 600).review(MESSAGES)
+        assert tiered.cooldown_remaining(ZAI) == 600.0
+
+    @pytest.mark.asyncio
+    async def test_reset_sooner_than_the_cooldown_keeps_the_cooldown(
+        self, clock: list[float], wall: list[float]
+    ):
+        soon = quota_failure("2026-12-11 22:01:00")  # 60s away
+        await pair(FakeProvider(error=soon), FakeProvider(), 600).review(MESSAGES)
+        assert tiered.cooldown_remaining(ZAI) == 600.0
