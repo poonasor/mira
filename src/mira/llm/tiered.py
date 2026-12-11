@@ -3,18 +3,22 @@
 A tier that fails because of its own health (rate limit, outage, auth, timeout)
 is cooled down process-wide, so later calls skip it until the cooldown expires.
 A failure specific to one request fails over without a cooldown, since a
-different provider may well accept that request.
+different provider may well accept that request. A used-up quota whose error
+names its reset time (z.ai code 1310) is cooled down until that time instead,
+so Mira stops spending a call on a certain 429 every cooldown period.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
 from mira.config import LLMConfig
-from mira.exceptions import LLMError, MiraError
+from mira.exceptions import LLMError, MiraError, QuotaExhaustedError
 from mira.llm.base import LLMProviderProtocol
 
 logger = logging.getLogger(__name__)
@@ -44,8 +48,22 @@ _COOLING_STATUSES = frozenset({401, 403, 404, 429})
 _cooldowns: dict[tuple[str, ...], float] = {}
 
 
+# z.ai words a used-up Coding Plan quota as "Your limit will reset at
+# 2026-12-14 15:14:26", without a zone. z.ai runs on Beijing time; reading the
+# stamp as UTC+8 is also the earliest plausible instant, so a wrong guess wakes
+# the tier early (one more 429, then the normal cooldown) rather than late.
+_QUOTA_RESET_RE = re.compile(r"reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2})", re.IGNORECASE)
+_QUOTA_RESET_ZONE = timezone(timedelta(hours=8))
+# A stamp further out than any monthly quota window is taken as garbage.
+_MAX_QUOTA_COOLDOWN_SECONDS = 32 * 24 * 3600
+
+
 def _now() -> float:
     return time.monotonic()
+
+
+def _wall_now() -> float:
+    return time.time()
 
 
 def tier_key(config: LLMConfig) -> tuple[str, ...]:
@@ -85,6 +103,28 @@ def is_health_failure(exc: BaseException) -> bool:
                 return True
         current = current.__cause__ or current.__context__
     return False
+
+
+def quota_reset_in(exc: BaseException) -> float | None:
+    """Seconds until a used-up quota resets, when the provider's error says so."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, QuotaExhaustedError):
+            match = _QUOTA_RESET_RE.search(str(current.details.get("body") or ""))
+            if match is None:
+                return None
+            try:
+                stamp = datetime.fromisoformat(match.group(1).replace(" ", "T"))
+            except ValueError:
+                return None
+            remaining = stamp.replace(tzinfo=_QUOTA_RESET_ZONE).timestamp() - _wall_now()
+            if 0 < remaining <= _MAX_QUOTA_COOLDOWN_SECONDS:
+                return remaining
+            return None
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def _prompt_text(messages: list) -> str:
@@ -167,12 +207,13 @@ class TieredProvider:
                     f"{name}: {exc.safe_message if isinstance(exc, MiraError) else type(exc).__name__}"
                 )
                 if is_health_failure(exc):
-                    _cooldowns[tier_key(cfg)] = _now() + self.cooldown_seconds
+                    cooldown = max(float(self.cooldown_seconds), quota_reset_in(exc) or 0.0)
+                    _cooldowns[tier_key(cfg)] = _now() + cooldown
                     logger.warning(
                         "%s failed (%s); cooling it down for %ds and failing over",
                         name,
                         exc,
-                        self.cooldown_seconds,
+                        cooldown,
                     )
                 else:
                     logger.warning("%s failed (%s); failing over", name, exc)
