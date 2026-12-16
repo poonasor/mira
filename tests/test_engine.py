@@ -2415,7 +2415,9 @@ class TestIncrementalDiff:
         full = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
         base_only = "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-p\n+q\n"
         mock_provider = self._provider_with_threads_and_compare(
-            threads=[self._make_thread()], full_diff=full, incremental=base_only,
+            threads=[self._make_thread()],
+            full_diff=full,
+            incremental=base_only,
         )
 
         mock_db = MagicMock()
