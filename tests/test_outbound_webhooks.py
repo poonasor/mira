@@ -7,6 +7,7 @@ endpoints (mirroring the fixture pattern in test_admin_settings.py).
 
 from __future__ import annotations
 
+import logging
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -151,6 +152,32 @@ class TestDeliverOne:
         assert result == (False, f"HTTP {status}")
         # Pinned to the address the SSRF check resolved (the autouse stub).
         assert requests == ["https://93.184.216.34/hook"]
+
+    @pytest.mark.parametrize(
+        ("url", "logged"),
+        [
+            (
+                "https://receiver.example/mira-webhook/lane/fixture-secret",
+                "/mira-webhook/…",
+            ),
+            ("https://receiver.example/hook?token=fixture-secret", "/…"),
+        ],
+    )
+    async def test_logs_never_carry_the_url_secret(self, url, logged, caplog):
+        client_type = httpx.AsyncClient
+        # 500 so the retry line is written as well as httpx's own request lines.
+        transport = httpx.MockTransport(lambda request: httpx.Response(500))
+        with (
+            caplog.at_level(logging.DEBUG),
+            patch(
+                "mira.outbound_webhooks.httpx.AsyncClient",
+                side_effect=lambda **kwargs: client_type(transport=transport, **kwargs),
+            ),
+        ):
+            await nf.deliver_one({"url": url}, nf.REVIEW_COMPLETED, {})
+        assert "fixture-secret" not in caplog.text
+        assert f"HTTP Request: POST https://93.184.216.34{logged} " in caplog.text
+        assert f"Webhook https://receiver.example{logged} attempt 1 failed" in caplog.text
 
     @pytest.mark.parametrize("status", [201, 202, 204])
     async def test_success_statuses_are_delivered(self, status):
