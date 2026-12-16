@@ -17,6 +17,7 @@ import logging
 import os
 import socket
 import time
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import ParseResult, urlparse
 
@@ -139,6 +140,30 @@ def mask_url(url: str) -> str:
     scheme = parsed.scheme or "https"
     tail = url[-4:] if len(url) >= 4 else url
     return f"{scheme}://{host}/…{tail}"
+
+
+# ── Log redaction ────────────────────────────────────────────────────────────
+
+
+def redact_url(url: str | httpx.URL) -> str:
+    """Only log the origin. Any path segment may contain a credential."""
+    parsed = httpx.URL(url)
+    return f"{parsed.scheme}://{parsed.netloc.decode('ascii')}/…"
+
+
+_delivering: ContextVar[bool] = ContextVar("mira_webhook_delivering", default=False)
+
+
+def _redact_delivery_request_log(record: logging.LogRecord) -> bool:
+    """httpx logs each request's full URL at INFO; reduce it for deliveries."""
+    if _delivering.get() and isinstance(record.args, tuple):
+        record.args = tuple(
+            redact_url(arg) if isinstance(arg, httpx.URL) else arg for arg in record.args
+        )
+    return True
+
+
+logging.getLogger("httpx").addFilter(_redact_delivery_request_log)
 
 
 # ── Payload rendering ────────────────────────────────────────────────────────
@@ -339,6 +364,7 @@ async def deliver_one(
     # 4xx is a real misconfiguration, so we stop immediately.
     for attempt in (1, 2):
         target, headers, extensions = _pinned_request(url, addresses, attempt)
+        delivering = _delivering.set(True)
         try:
             async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
                 resp = await client.post(
@@ -350,9 +376,12 @@ async def deliver_one(
             if resp.status_code < 500:
                 return False, last_detail  # client error — don't retry
         except httpx.HTTPError as exc:
-            last_detail = f"{type(exc).__name__}: {exc}"
+            # The detail also goes to the logs. Exception text may include the URL.
+            last_detail = type(exc).__name__
+        finally:
+            _delivering.reset(delivering)
         if attempt == 1:
-            logger.debug("Webhook %s attempt 1 failed (%s); retrying", url, last_detail)
+            logger.debug("Webhook %s attempt 1 failed (%s); retrying", redact_url(url), last_detail)
     return False, last_detail or "delivery failed"
 
 
