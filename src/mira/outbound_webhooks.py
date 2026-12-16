@@ -146,15 +146,9 @@ def mask_url(url: str) -> str:
 
 
 def redact_url(url: str | httpx.URL) -> str:
-    """Scheme, host and first path segment, for logs.
-
-    A webhook URL is its own credential: anything after the first segment, the
-    query string or the userinfo may be the secret.
-    """
+    """Only log the origin. Any path segment may contain a credential."""
     parsed = httpx.URL(url)
-    first, _, rest = parsed.path.strip("/").partition("/")
-    path = f"/{first}/…" if rest else "/…"
-    return f"{parsed.scheme}://{parsed.netloc.decode('ascii')}{path}"
+    return f"{parsed.scheme}://{parsed.netloc.decode('ascii')}/…"
 
 
 _delivering: ContextVar[bool] = ContextVar("mira_webhook_delivering", default=False)
@@ -382,7 +376,8 @@ async def deliver_one(
             if resp.status_code < 500:
                 return False, last_detail  # client error — don't retry
         except httpx.HTTPError as exc:
-            last_detail = f"{type(exc).__name__}: {exc}"
+            # The detail also goes to the logs. Exception text may include the URL.
+            last_detail = type(exc).__name__
         finally:
             _delivering.reset(delivering)
         if attempt == 1:

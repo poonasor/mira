@@ -154,16 +154,15 @@ class TestDeliverOne:
         assert requests == ["https://93.184.216.34/hook"]
 
     @pytest.mark.parametrize(
-        ("url", "logged"),
+        "url",
         [
-            (
-                "https://receiver.example/mira-webhook/lane/fixture-secret",
-                "/mira-webhook/…",
-            ),
-            ("https://receiver.example/hook?token=fixture-secret", "/…"),
+            "https://receiver.example/mira-webhook/lane/fixture-secret",
+            "https://receiver.example/fixture-secret/events",
+            "https://receiver.example/hook?token=fixture-secret",
+            "https://user:fixture-secret@receiver.example/hook",
         ],
     )
-    async def test_logs_never_carry_the_url_secret(self, url, logged, caplog):
+    async def test_logs_never_carry_the_url_secret(self, url, caplog):
         client_type = httpx.AsyncClient
         # 500 so the retry line is written as well as httpx's own request lines.
         transport = httpx.MockTransport(lambda request: httpx.Response(500))
@@ -176,8 +175,8 @@ class TestDeliverOne:
         ):
             await nf.deliver_one({"url": url}, nf.REVIEW_COMPLETED, {})
         assert "fixture-secret" not in caplog.text
-        assert f"HTTP Request: POST https://93.184.216.34{logged} " in caplog.text
-        assert f"Webhook https://receiver.example{logged} attempt 1 failed" in caplog.text
+        assert "HTTP Request: POST https://93.184.216.34/… " in caplog.text
+        assert "Webhook https://receiver.example/… attempt 1 failed" in caplog.text
 
     @pytest.mark.parametrize("status", [201, 202, 204])
     async def test_success_statuses_are_delivered(self, status):
@@ -254,14 +253,19 @@ class TestDeliverOne:
         assert nf.is_safe_webhook_url("http://localhost/x") is False
         assert nf.is_safe_webhook_url("http://169.254.169.254/") is False
 
-    async def test_network_error_swallowed(self):
-        factory, _ = _mock_httpx(side_effect=httpx.ConnectError("boom"))
+    async def test_network_error_swallowed(self, caplog):
+        caplog.set_level(logging.DEBUG)
+        factory, _ = _mock_httpx(
+            side_effect=httpx.ConnectError("failed at https://example.com/fixture-secret")
+        )
         with patch("mira.outbound_webhooks.httpx.AsyncClient", factory):
             ok, detail = await nf.deliver_one(
                 {"url": "https://example.com/h"}, nf.REVIEW_COMPLETED, {}
             )
         assert ok is False
         assert "ConnectError" in detail
+        assert "fixture-secret" not in detail
+        assert "fixture-secret" not in caplog.text
 
 
 class TestSsrfResolution:
