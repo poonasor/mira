@@ -2406,6 +2406,48 @@ class TestIncrementalDiff:
         assert captured["diff_text"] == "INCR"
 
     @pytest.mark.asyncio
+    async def test_round_2_base_only_push_reviews_full_diff(self, monkeypatch):
+        """A new head that touches none of the PR's files (a merge of main) must
+        still be scored: review the full PR diff, never an empty diff
+        (runner-engine #147 sat at score=none after Update branch)."""
+        from mira.core.engine import ReviewEngine
+
+        full = "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y\n"
+        base_only = "diff --git a/other.py b/other.py\n--- a/other.py\n+++ b/other.py\n@@ -1 +1 @@\n-p\n+q\n"
+        mock_provider = self._provider_with_threads_and_compare(
+            threads=[self._make_thread()], full_diff=full, incremental=base_only,
+        )
+
+        mock_db = MagicMock()
+        mock_db.get_last_reviewed_sha = MagicMock(return_value="OLD_SHA")
+        mock_db.get_repo = MagicMock(return_value=None)
+        mock_db.set_last_reviewed_sha = MagicMock()
+        monkeypatch.setattr("mira.dashboard.api._app_db", mock_db)
+
+        captured: dict = {}
+
+        async def fake_internal(self, diff_text, **kwargs):
+            captured["diff_text"] = diff_text
+            captured["walkthrough"] = kwargs.get("walkthrough_diff_text")
+            from mira.models import ReviewResult
+
+            return ReviewResult(comments=[], summary="")
+
+        monkeypatch.setattr(ReviewEngine, "_review_diff_internal", fake_internal)
+
+        engine = ReviewEngine(
+            config=MiraConfig(),
+            llm=AsyncMock(),
+            provider=mock_provider,
+            bot_name="mira",
+        )
+        await engine.review_pr("https://github.com/o/r/pull/1")
+
+        mock_provider.get_compare_diff.assert_awaited_once()
+        assert captured["diff_text"] == full
+        assert captured["walkthrough"] is None
+
+    @pytest.mark.asyncio
     async def test_round_2_falls_back_to_full_diff_when_no_sha(self, monkeypatch):
         """Missing last_reviewed_sha → no incremental fetch, full diff used.
         Backward compat for PRs that existed before the feature shipped."""

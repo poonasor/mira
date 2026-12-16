@@ -1186,13 +1186,20 @@ class ReviewEngine:
                         diff_text = incremental
                         incremental_since = last_sha
                     else:
+                        # The new head changes none of the PR's own files: a
+                        # merge of the base branch (e.g. GitHub "Update
+                        # branch"). Skipping here posted score=none on the new
+                        # head, and merge gates that need a score on the exact
+                        # head then held a PR Mira had already approved
+                        # (runner-engine #147, card 4513). Review the whole PR
+                        # instead, so the new head gets a real score.
                         logger.info(
-                            "Round %d: no new commits since %s on PR %s, skipping review",
+                            "Round %d: no PR-file changes since %s on PR %s "
+                            "(base-branch merge); reviewing the full diff to score the new head",
                             review_round,
                             last_sha[:8],
                             pr_info.url,
                         )
-                        diff_text = ""
             except Exception as exc:
                 logger.warning(
                     "Incremental diff fetch failed, falling back to full diff: %s",
