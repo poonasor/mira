@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 from mira.analysis.severity import classify_severity
 from mira.config import MiraConfig
+from mira.core import dependabot
 from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
@@ -63,6 +64,7 @@ from mira.models import (
     WALKTHROUGH_MARKER,
     BotThreadRecord,
     ChunkFailure,
+    DependabotSnapshot,
     FileChangeType,
     FileDiff,
     KeyIssue,
@@ -289,6 +291,7 @@ def _clamp_confidence_to_findings(
     security_failed: bool = False,
     mention: str = "@miracodeai",
     open_threads: list[BotThreadRecord] | None = None,
+    allow_raise: bool = True,
 ) -> None:
     """Tighten the walkthrough confidence score based on actual review findings.
 
@@ -361,6 +364,12 @@ def _clamp_confidence_to_findings(
                 f"warning{'s' if open_warnings != 1 else ''} from an earlier review "
                 f"{'are' if open_warnings != 1 else 'is'} still open."
             )
+        elif not allow_raise:
+            # No posted comments are not grounds to upgrade a dependency verdict.
+            if unverified and cs.score > 4:
+                cs.score = 4
+                cs.label = "No confirmed issues"
+                cs.reason = "Possible issues need a manual check."
         elif unverified:
             cs.score = 4
             cs.label = "No confirmed issues"
@@ -1018,7 +1027,14 @@ class ReviewEngine:
                         logger.warning("Failed to publish failed-review score: %s", score_exc)
             await self._finish_check(pr_info, run_id, "failure", None)
             raise
-        await self._finish_check(pr_info, run_id, self._check_status_key(result), result)
+        status = self._check_status_key(result)
+        if (
+            pr_info.dependabot_snapshot
+            and result.formal_review_score is None
+            and status == "success"
+        ):
+            status = "incomplete"
+        await self._finish_check(pr_info, run_id, status, result)
         return result
 
     async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
@@ -1142,7 +1158,8 @@ class ReviewEngine:
         # Overlap detection keeps the full diff — its fingerprint must cover the
         # whole PR, not just the latest commits.
         full_diff_text = diff_text
-        if review_round >= 2 and pr_info.head_sha:
+        # Dependency scores require fresh coverage of the entire pinned comparison.
+        if review_round >= 2 and pr_info.head_sha and not pr_info.dependabot_snapshot:
             try:
                 from mira.dashboard.api import _app_db
 
@@ -1239,6 +1256,7 @@ class ReviewEngine:
                 resolved_threads=resolved_thread_dicts or None,
                 team_conventions=team_conventions,
                 walkthrough_diff_text=full_diff_text if incremental_since else None,
+                dependency_snapshot=pr_info.dependabot_snapshot,
             )
             result.incremental_since = incremental_since
             result.pr_file_count = pr_file_count
@@ -1353,6 +1371,7 @@ class ReviewEngine:
                 security_failed=bool(result.security_failures),
                 mention=self._mention(),
                 open_threads=open_threads,
+                allow_raise=pr_info.dependabot_snapshot is None,
             )
             # After the findings clamp, which may raise a score to 5 when
             # nothing posted: a missing acceptance criterion still caps it.
@@ -1713,6 +1732,7 @@ class ReviewEngine:
         *,
         pr_title: str = "",
         pr_description: str = "",
+        dependency_diff: str = "",
     ) -> WalkthroughResult | None:
         """Generate walkthrough metadata without running code review passes."""
         if not self.config.review.walkthrough:
@@ -1724,6 +1744,8 @@ class ReviewEngine:
                 pr_title=pr_title,
                 pr_description=pr_description,
             )
+            if dependency_diff:
+                wt_messages[-1]["content"] += f"\n{dependabot.INSTRUCTIONS}\n{dependency_diff}"
             # Models occasionally submit the tool call without the summary
             # (Sonnet 5 did so on about one call in six on real PRs), so a
             # bad submission gets corrective retries that name what was
@@ -1731,9 +1753,14 @@ class ReviewEngine:
             # walkthrough diagnosable from the server log alone.
             attempt = 0
             while True:
+                if dependency_diff and not self._fits_context(wt_messages):
+                    logger.warning("Dependabot walkthrough exceeds context budget")
+                    return None
                 wt_raw = await self.llm.walkthrough(wt_messages)
                 try:
-                    wt_parsed = parse_walkthrough_response(wt_raw)
+                    wt_parsed = parse_walkthrough_response(
+                        wt_raw, require_explicit_score=bool(dependency_diff)
+                    )
                     break
                 except ResponseParseError as exc:
                     attempt += 1
@@ -1766,6 +1793,10 @@ class ReviewEngine:
             logger.warning("Walkthrough generation failed, skipping: %s", exc)
             return None
 
+    def _fits_context(self, messages: list[dict[str, str]]) -> bool:
+        tokens = sum(self.llm.count_tokens(m["content"]) for m in messages)
+        return tokens + self.config.llm.max_tokens + 2000 <= self.config.llm.max_context_tokens
+
     async def review_diff(
         self, diff_text: str, *, local_snapshot: GitSnapshot | None = None
     ) -> ReviewResult:
@@ -1784,6 +1815,7 @@ class ReviewEngine:
         team_conventions: str = "",
         walkthrough_diff_text: str | None = None,
         local_snapshot: GitSnapshot | None = None,
+        dependency_snapshot: DependabotSnapshot | None = None,
     ) -> ReviewResult:
         """Core review pipeline.
 
@@ -1812,7 +1844,9 @@ class ReviewEngine:
                 skipped_reason="No files to review",
             )
 
-        filtered = filter_files(patch.files, self.config.filter)
+        filtered = filter_files(
+            patch.files, self.config.filter, dependabot_npm=dependency_snapshot is not None
+        )
         if not filtered:
             return ReviewResult(
                 summary="All files were filtered out.",
@@ -1826,6 +1860,14 @@ class ReviewEngine:
             max_per_file_size=self.config.review.max_file_size,
             only_paths=only_paths,
         )
+        if dependency_snapshot:
+            reason = dependabot.coverage_error(
+                dependency_snapshot, selected, len(diff_text.encode("utf-8"))
+            )
+            if len(selected) != len(patch.files):
+                reason = "Dependabot review incomplete: some files were excluded or over budget."
+            if reason:
+                return ReviewResult(summary=reason, skipped_reason=reason)
         if not selected:
             return ReviewResult(
                 summary="No files were selected for review.",
@@ -1993,7 +2035,10 @@ class ReviewEngine:
         # Fire walkthrough early so review_pr can post it before chunk review finishes.
         walkthrough_task = _asyncio.create_task(
             self.generate_walkthrough(
-                walkthrough_files, pr_title=pr_title, pr_description=pr_description
+                walkthrough_files,
+                pr_title=pr_title,
+                pr_description=pr_description,
+                dependency_diff=diff_text if dependency_snapshot else "",
             )
         )
 
@@ -2038,11 +2083,16 @@ class ReviewEngine:
 
         expanded = expand_context(filtered, self.config.review.context_lines)
 
-        chunks = chunk_files(
-            expanded,
-            max_tokens=self.config.llm.max_context_tokens,
-            provider=self.llm,
-        )
+        if dependency_snapshot:
+            # Keep manifest and lock changes together. The normal chunker can
+            # silently drop trailing hunks; instead check the rendered prompt.
+            chunks = [ReviewChunk(files=expanded, token_estimate=self.llm.count_tokens(diff_text))]
+        else:
+            chunks = chunk_files(
+                expanded,
+                max_tokens=self.config.llm.max_context_tokens,
+                provider=self.llm,
+            )
 
         learned_rules: list[str] = []
         custom_rules: list[dict[str, str]] = []
@@ -2139,6 +2189,17 @@ class ReviewEngine:
                         team_conventions=team_conventions,
                     )
 
+                    if dependency_snapshot:
+                        messages[-1]["content"] = (
+                            f"{dependabot.INSTRUCTIONS} Include a nonempty summary, comments, "
+                            "metadata.reviewed_files (actual file count) and metadata.skipped_reason "
+                            "(null if complete).\n\n" + messages[-1]["content"]
+                        )
+                        if not self._fits_context(messages):
+                            return _ChunkOutcome(
+                                failure=_chunk_failure(idx, chunk, "dependency context limit")
+                            )
+
                     # LLM errors seen on this chunk, so a failure caused by a
                     # rate limit or used-up quota says so instead of blaming
                     # the response format.
@@ -2152,6 +2213,7 @@ class ReviewEngine:
                             salvage=salvage,
                             infer_path=lambda item: _infer_comment_path(item, chunk.files),
                             all_or_nothing=all_or_nothing,
+                            required_files=len(chunk.files) if dependency_snapshot else None,
                         )
                         return (
                             convert_to_review_comments(

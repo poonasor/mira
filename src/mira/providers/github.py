@@ -20,6 +20,7 @@ from mira import graphify_impact
 from mira.exceptions import ProviderError
 from mira.models import (
     BotThreadRecord,
+    DependabotSnapshot,
     FileHistoryEntry,
     HumanReviewComment,
     OpenPRRef,
@@ -235,7 +236,22 @@ class GitHubProvider(BaseProvider):
             gh_repo = gh.get_repo(f"{owner}/{repo}")
             pr = gh_repo.get_pull(number)
             user = pr.user
+            # Trust the GitHub PR author, not a sender, branch name or commit message.
+            snapshot = None
+            if (
+                user
+                and user.login == "dependabot[bot]"
+                and user.type == "Bot"
+                and user.id == 49699333
+                and pr.head.ref.startswith("dependabot/npm_and_yarn/")
+                and pr.head.repo
+                and pr.head.repo.full_name.casefold() == f"{owner}/{repo}".casefold()
+            ):
+                snapshot = DependabotSnapshot(
+                    pr.base.sha, pr.changed_files, pr.additions, pr.deletions
+                )
             return PRInfo(
+                dependabot_snapshot=snapshot,
                 title=pr.title or "",
                 description=pr.body or "",
                 base_branch=pr.base.ref,
@@ -282,6 +298,15 @@ class GitHubProvider(BaseProvider):
         return _normalize_permission(permission)
 
     async def get_pr_diff(self, pr_info: PRInfo) -> str:
+        if snapshot := pr_info.dependabot_snapshot:
+            # A moving /pulls/N diff can race a rebase. Never substitute the
+            # lossy per-file fallback for this exact merge-base comparison.
+            if not all(
+                re.fullmatch(r"[0-9a-f]{40}", sha or "")
+                for sha in (snapshot.base_sha, pr_info.head_sha)
+            ):
+                raise ProviderError("Cannot pin Dependabot comparison")
+            return await self.get_compare_diff(pr_info, snapshot.base_sha, pr_info.head_sha)
         diff_url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/pulls/{pr_info.number}"
         token = await self._resolve_token()
         headers = {

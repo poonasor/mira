@@ -173,6 +173,7 @@ def parse_llm_response(
     salvage: bool = False,
     infer_path: Callable[[dict], str | None] | None = None,
     all_or_nothing: bool = False,
+    required_files: int | None = None,
 ) -> LLMReviewResponse:
     """Parse raw LLM text output into a validated LLMReviewResponse.
 
@@ -187,6 +188,21 @@ def parse_llm_response(
     """
     cleaned = strip_think_blocks(raw_text)
     cleaned = strip_code_fences(cleaned)
+
+    if required_files is not None:
+        # For dependency verdicts, do not salvage a partial tool submission.
+        try:
+            review = LLMReviewResponse.model_validate_json(cleaned, strict=True)
+        except ValidationError as exc:
+            raise ResponseParseError("Invalid dependency review") from exc
+        if (
+            "comments" not in review.model_fields_set
+            or not review.summary.strip()
+            or review.metadata.skipped_reason
+            or review.metadata.reviewed_files != required_files
+        ):
+            raise ResponseParseError("Dependency review did not confirm full coverage")
+        return review
 
     # strict=False tolerates raw newlines from models that double-encode the
     # comments array as a pretty-printed JSON string; the repair pass salvages
@@ -596,16 +612,27 @@ def _validate_change_groups(raw_groups: list) -> list[LLMWalkthroughChangeGroup]
     return groups
 
 
-def parse_walkthrough_response(raw_text: str) -> LLMWalkthroughResponse:
+def parse_walkthrough_response(
+    raw_text: str, *, require_explicit_score: bool = False
+) -> LLMWalkthroughResponse:
     """Parse raw LLM text output into a validated LLMWalkthroughResponse."""
     cleaned = strip_think_blocks(raw_text)
     cleaned = strip_code_fences(cleaned)
 
-    # Some models leak Anthropic-style tool-call XML around/inside the JSON
-    # arguments (e.g. a trailing ``</parameter></invoke>``). Use the lenient
-    # loader the review path uses so an external leak truncates cleanly instead
-    # of killing the walkthrough.
-    data = loads_lenient(cleaned)
+    if require_explicit_score:
+        # Never turn repaired JSON, a coerced bool or the schema's default 3
+        # into a dependency verdict.
+        try:
+            data = json.loads(cleaned)
+        except ValueError as exc:
+            raise ResponseParseError("Incomplete dependency walkthrough") from exc
+        confidence = data.get("confidence_score") if isinstance(data, dict) else None
+        score = confidence.get("score") if isinstance(confidence, dict) else None
+        if type(score) is not int or not 1 <= score <= 5:
+            raise ResponseParseError("Expected an explicit integer confidence score (1-5)")
+    else:
+        # Tolerate leaked tool XML in ordinary walkthroughs.
+        data = loads_lenient(cleaned)
     if data is None:
         raise ResponseParseError("Walkthrough response is not valid JSON")
     if not isinstance(data, dict):

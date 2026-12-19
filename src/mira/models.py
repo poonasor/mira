@@ -565,6 +565,16 @@ class ReviewResult:
         )
 
 
+@dataclass(frozen=True)
+class DependabotSnapshot:
+    """GitHub's full change totals and base for a verified npm ecosystem PR."""
+
+    base_sha: str
+    changed_files: int
+    additions: int
+    deletions: int
+
+
 @dataclass
 class PRInfo:
     """Metadata about a pull request."""
@@ -585,6 +595,7 @@ class PRInfo:
     # and surfaced (with avatar) in the activity dashboard.
     author: str = ""
     author_avatar_url: str = ""
+    dependabot_snapshot: DependabotSnapshot | None = None
 
 
 @dataclass

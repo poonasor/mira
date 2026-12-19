@@ -99,7 +99,13 @@ def _sort_priority(file_diff: FileDiff) -> tuple[int, int]:
     return (type_order.get(file_diff.change_type, 4), -file_diff.total_changes)
 
 
-def filter_files(files: list[FileDiff], config: FilterConfig) -> list[FileDiff]:
+# Only relax built-in patterns for these exact basenames, never *.lock globally.
+_NPM_LOCKS = {"package-lock.json", "pnpm-lock.yaml", "yarn.lock"}
+
+
+def filter_files(
+    files: list[FileDiff], config: FilterConfig, *, dependabot_npm: bool = False
+) -> list[FileDiff]:
     """Filter files based on configuration rules.
 
     Excludes binary files, pattern-matched files, deleted files (if configured),
@@ -111,7 +117,15 @@ def filter_files(files: list[FileDiff], config: FilterConfig) -> list[FileDiff]:
             continue
         if config.exclude_deleted and f.change_type == FileChangeType.DELETED:
             continue
-        if _matches_any_pattern(f.path, config.exclude_patterns):
+        patterns = config.exclude_patterns
+        name = f.path.rsplit("/", 1)[-1]
+        if (
+            dependabot_npm
+            and name in _NPM_LOCKS
+            and "exclude_patterns" not in config.model_fields_set
+        ):
+            patterns = [p for p in patterns if p not in (name, "*.lock")]
+        if _matches_any_pattern(f.path, patterns):
             continue
         if config.skip_docs and is_docs_path(f.path):
             continue
