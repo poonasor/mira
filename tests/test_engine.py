@@ -23,7 +23,7 @@ from mira.core.engine import (
     _security_relevant_files,
 )
 from mira.core.threads import _extract_sections
-from mira.exceptions import ProviderError
+from mira.exceptions import ProviderError, ReviewDeliveryError
 from mira.llm.provider import LLMProvider
 from mira.models import (
     WALKTHROUGH_MARKER,
@@ -155,7 +155,13 @@ def mock_provider(sample_diff_text: str) -> AsyncMock:
         repo="repo",
     )
     provider.get_pr_diff.return_value = sample_diff_text
-    provider.post_review = AsyncMock()
+
+    async def acknowledge_review(_info: PRInfo, result: ReviewResult, **_kwargs) -> list[int]:
+        receipt = result.begin_delivery()
+        receipt.acknowledge(*range(len(result.comments)))
+        return [0] * len(result.comments)
+
+    provider.post_review = AsyncMock(side_effect=acknowledge_review)
     provider.post_comment = AsyncMock()
     provider.find_bot_comment = AsyncMock(return_value=None)
     provider.update_comment = AsyncMock()
@@ -314,11 +320,12 @@ class TestReviewEngine:
         engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
         engine._review_diff_internal = AsyncMock(return_value=result)
 
-        with pytest.raises(ProviderError) as raised:
+        with pytest.raises(ReviewDeliveryError) as raised:
             await engine.review_pr(info.url)
 
-        assert raised.value is error
-        assert raised.value.__cause__ is cause
+        assert raised.value.result is result
+        assert raised.value.__cause__ is error
+        assert error.__cause__ is cause
         mock_provider.post_review.assert_awaited_once_with(info, result, bot_name=engine.bot_name)
         assert result.comments == [finding]
         assert result.formal_review_score == 4
@@ -328,7 +335,7 @@ class TestReviewEngine:
         mock_provider.finish_check_run.assert_awaited_once()
         check = mock_provider.finish_check_run.await_args
         assert check.args == (info, 17, "failure")
-        assert check.kwargs["title"] == "Code Review Publication Failed"
+        assert check.kwargs["title"] == "Finding Delivery Failed"
 
     @pytest.mark.asyncio
     async def test_cancelled_review_does_not_publish_a_failed_score(
@@ -2450,6 +2457,30 @@ class TestIncrementalDiff:
         assert captured["walkthrough"] is None
 
     @pytest.mark.asyncio
+    async def test_round_2_reuses_full_diff_on_compare_failure(self, monkeypatch, caplog):
+        from mira.models import ReviewResult
+
+        provider = self._provider_with_threads_and_compare([self._make_thread()], incremental="")
+        provider.get_compare_diff.side_effect = ProviderError("compare returned 404")
+        db = MagicMock()
+        db.get_last_reviewed_sha.return_value = "OLD_SHA"
+        db.get_repo.return_value = None
+        monkeypatch.setattr("mira.dashboard.api._app_db", db)
+        engine = ReviewEngine(
+            config=MiraConfig(), llm=AsyncMock(), provider=provider, bot_name="mira"
+        )
+        review = AsyncMock(return_value=ReviewResult())
+        monkeypatch.setattr(engine, "_review_diff_internal", review)
+
+        result = await engine.review_pr("https://github.com/o/r/pull/1")
+
+        provider.get_pr_diff.assert_awaited_once()
+        provider.get_compare_diff.assert_awaited_once()
+        assert review.await_args.args[0] == "FULL"
+        assert result.incremental_since == ""
+        assert "falling back to full diff" in caplog.text
+
+    @pytest.mark.asyncio
     async def test_round_2_falls_back_to_full_diff_when_no_sha(self, monkeypatch):
         """Missing last_reviewed_sha → no incremental fetch, full diff used.
         Backward compat for PRs that existed before the feature shipped."""
@@ -3727,7 +3758,11 @@ class TestIncrementalWalkthroughScope:
         assert result.key_issues == []
 
         details = provider.finish_check_run.call_args.kwargs["details"]
-        assert details == "2 files in PR · 1 reviewed in this push"
+        assert details == (
+            "Findings: unrecorded drafted · 0 retained · 0 confirmed delivered · "
+            "0 not delivered · 0 unconfirmed. Finding delivery: complete. "
+            "Review coverage: complete. · 2 files in PR · 1 reviewed in this push"
+        )
 
     @pytest.mark.asyncio
     async def test_round_1_describes_the_reviewed_diff(self, monkeypatch):
